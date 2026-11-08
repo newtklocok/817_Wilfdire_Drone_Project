@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>817 Ground Station - USB diagnostic</title>
+<style>body{font:16px system-ui;background:#101b28;color:#edf4fa;max-width:900px;margin:auto;padding:24px}button{padding:10px 16px;margin:6px;background:#4bbcae;border:0;border-radius:5px;cursor:pointer}section{background:#203042;padding:18px;border-radius:10px;margin:14px 0}.grid{display:grid;grid-template-columns:repeat(8,1fr);max-width:480px;gap:2px}.cell{aspect-ratio:1;display:grid;place-items:center;color:#fff;font-size:clamp(9px,2vw,15px);text-shadow:0 1px 3px #000}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:200px;overflow:auto}a{color:#89e1d8}</style></head>
+<body><h1>817 Ground Station</h1><p>USB sensor diagnostic — radio and optical images are not connected yet.</p><button id="connect">Connect USB serial</button><button id="demo">Show demo data</button><button id="disconnect">Disconnect</button><p id="status">Disconnected</p>
+<section><h2>Telemetry</h2><p id="info">Waiting for data.</p><a id="map" target="_blank" rel="noopener noreferrer" hidden>Open GPS location on OpenStreetMap</a></section><section><h2>Thermal array (°C)</h2><p>Display automatically scales to each frame. This is not a calibrated fire detector.</p><div class="grid" id="grid"></div></section><section><h2>Serial messages</h2><pre id="log"></pre></section>
+<script>
+let port=null, reader=null, reading=false; const $=id=>document.getElementById(id);
+function log(s){$('log').textContent=($('log').textContent+s+'\n').slice(-6000)}
+function render(d){
+ if(d.type!=='telemetry')return; let peak=Number.isFinite(d.peak_c)?d.peak_c.toFixed(1)+' °C':'unavailable';
+ $('info').textContent=`Peak: ${peak} | Alert: ${d.alert?'YES':'no'} | GPS: ${d.gps_valid?'valid':'no current fix'} | Satellites: ${d.satellites??'unknown'} | Uptime: ${(d.ms/1000).toFixed(1)} s`;
+ const map=$('map'); if(d.gps_valid && Number.isFinite(d.lat)&&Number.isFinite(d.lon)&&Math.abs(d.lat)<=90&&Math.abs(d.lon)<=180){map.href=`https://www.openstreetmap.org/?mlat=${d.lat}&mlon=${d.lon}#map=16/${d.lat}/${d.lon}`;map.hidden=false}else map.hidden=true;
+ const grid=$('grid');grid.replaceChildren(); if(!Array.isArray(d.pixels)||d.pixels.length!==64){grid.textContent='No thermal frame';return} const valid=d.pixels.filter(Number.isFinite); if(!valid.length){grid.textContent='No valid pixels';return} const min=Math.min(...valid), max=Math.max(...valid);
+ for(const v of d.pixels){const c=document.createElement('div');c.className='cell';if(Number.isFinite(v)){const t=max===min?0.5:(v-min)/(max-min);c.style.background=`hsl(${240-240*t} 85% 45%)`;c.textContent=v.toFixed(1)}else{c.style.background='#555';c.textContent='—'}grid.appendChild(c)}
+}
+async function stop(){reading=false;if(reader){try{await reader.cancel()}catch(e){log(String(e))}}}
+$('disconnect').onclick=stop;
+$('connect').onclick=async()=>{if(!('serial' in navigator)){alert('Web Serial unavailable. Use Chrome or Edge on localhost.');return}if(reading)return;try{port=await navigator.serial.requestPort();await port.open({baudRate:115200});reading=true;$('status').textContent='Connected at 115200 baud';let buffer='';reader=port.readable.getReader();while(reading){const {value,done}=await reader.read();if(done)break;buffer+=new TextDecoder().decode(value,{stream:true});let i;while((i=buffer.indexOf('\n'))>=0){const line=buffer.slice(0,i).trim();buffer=buffer.slice(i+1);if(!line)continue;try{render(JSON.parse(line))}catch{log(line)}}if(buffer.length>100000){buffer='';log('Input buffer reset')}}}catch(e){log(String(e))}finally{reading=false;if(reader){reader.releaseLock();reader=null}if(port){try{await port.close()}catch(e){log(String(e))}port=null}$('status').textContent='Disconnected'}};
+$('demo').onclick=()=>render({type:'telemetry',ms:12345,peak_c:42,alert:true,gps_valid:true,lat:43.6577,lon:-79.3788,satellites:8,pixels:Array.from({length:64},(_,i)=>20+22*Math.exp(-((i%8-4)**2+(Math.floor(i/8)-3)**2)/5))});
+</script></body></html>

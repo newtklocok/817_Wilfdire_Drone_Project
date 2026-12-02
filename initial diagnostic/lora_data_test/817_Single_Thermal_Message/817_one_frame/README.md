@@ -1,0 +1,16 @@
+# AER 817: One thermal message, then GPS
+
+This is an experimental bench test. The ESP32 sends all 64 thermal pixels as one serial message to the airborne PJ26. Ten seconds later it sends GPS in a separate message. Another ten seconds later it sends the next thermal frame. The camera image is not transmitted.
+
+The PJ26 firmware decides how UART data becomes radio packets. One UART write is not proof of one RF packet. The 180+ byte thermal message may be split, buffered, truncated or rejected by your particular PJ26 firmware. The earlier short-message test did not establish its length limit or timing. The 10-second waits are provisional and radio.flush() only waits for the ESP32 UART, not for transmission over the air. The receiver rejects malformed messages and XOR-checksum failures; XOR cannot detect every corruption. No acknowledgements, retries or error correction are provided.
+
+## Setup
+1. Use the radio wiring that already worked: ESP32 GPIO47 -> airborne PJ26 PA10, and GND -> GND. GPS TX -> ESP32 GPIO1; optional GPS RX -> GPIO2. AMG SDA GPIO41 and SCL GPIO42. Confirm your actual connections. Keep antennas installed when powering radios. The possibility of onboard PJ26 USB-UART contention on PA10 is unresolved despite your successful test; inspect the board schematic if issues arise. Use 3.3V-compatible logic.
+2. Open `LoRa_Telemetry/LoRa_Telemetry.ino` by itself in Arduino IDE. Select ESP32S3 Dev Module and ESP32 COM port. Install Adafruit AMG88xx and TinyGPSPlus if needed. Check constants near the top.
+3. Upload. On the ESP32 Serial Monitor at 115200, TX bytes=... @B indicates a thermal message; @G indicates GPS; @E means thermal initialization or plausibility failure. Close the monitor before uploading again.
+4. Open the `ground_station` folder in Windows Explorer. Type cmd into its address bar and press Enter. Run `python -m http.server 8000` or `py -m http.server 8000` and keep it open. Open http://localhost:8000 in desktop Chrome or Edge.
+5. Close any other app using the ground PJ26's COM port, click Connect in the webpage, and select the ground PJ26 COM port at 9600 baud. Wait at least 30 seconds for both message types.
+
+Thermal values are signed 16-bit integers in tenths of °C, 128 bytes encoded as 172 printable base64 characters. @B identifies the thermal message; @G the GPS message. Both have a short XOR checksum. If GPS has no fix, thermal can still appear. Camera panel displays No image. Map needs internet; it shows payload coordinates, not fire location. 40°C is a bench-test threshold, not validated fire detection. The thermal library does not report per-frame transfer failure, so a disconnected sensor might still appear initialized; this prototype is not suitable for fire safety or flight decisions.
+
+If @B is missing, chopped, or marked ? compare it with the ESP32 TX log and ground PJ26's 9600 baud serial monitor. The webpage has to be disconnected while the terminal uses that same COM port. Increase the interval only after observing whether it helps; do not assume timing is the sole cause. If the PJ26 cannot carry this message intact, use a smaller or different encoding, multiple packets, or change the PJ26 firmware after checking its documentation. No physical hardware test or Arduino compilation was possible when creating these files.

@@ -1,13 +1,12 @@
-// 817 Project: USB sensor diagnostic. Set the four GPIOs to match YOUR wiring.
-// This sketch does not drive the PJ26 or camera.
+
 #include <Wire.h>
 #include <Adafruit_AMG88xx.h>
 #include <TinyGPSPlus.h>
 
-constexpr int I2C_SDA = 41; // CHANGE to ESP32 GPIO connected to AMG8833 SDA
-constexpr int I2C_SCL = 42; // CHANGE to ESP32 GPIO connected to AMG8833 SCL
-constexpr int GPS_RX = 1;  // CHANGE to ESP32 GPIO connected to GPS TX
-constexpr int GPS_TX = 2;  // CHANGE to ESP32 GPIO connected to GPS RX, or leave -1
+constexpr int I2C_SDA = 41; 
+constexpr int I2C_SCL = 42; 
+constexpr int GPS_RX = 2;  
+constexpr int GPS_TX = 1;  
 constexpr float ALERT_C = 40.0f; // Bench-test placeholder, not a validated fire threshold
 constexpr unsigned long PERIOD_MS = 2000;
 
@@ -40,8 +39,7 @@ void loop() {
 
   float pixels[64];
   if (thermalOK) thermal.readPixels(pixels);
-  // The Adafruit readPixels API does not expose a per-frame success status.
-  // Reset or reinitialize if you observe disconnected or implausible readings.
+
   float peak = -1000;
   if (thermalOK) for (float pixel : pixels) if (isfinite(pixel) && pixel > peak) peak = pixel;
 

@@ -1,0 +1,585 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AER 817 - Wildfire Detection Drone - Ground Station</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+  :root { --bg:#f7f9f7; --panel:#ffffff; --line:#c3cfc8; --text:#16221c; --muted:#5f6d65;
+          --placeholder:#edf1ed; --btn:#dcebe0; --btnline:#8fae9a;
+          --gap: clamp(8px, 1vw, 18px); }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+
+  /* The page fills the browser window. Text size grows/shrinks with the window width. */
+  body { margin: 0; padding: var(--gap); display: flex; flex-direction: column;
+         font-family: "Segoe UI", system-ui, Arial, sans-serif;
+         font-size: clamp(13px, 0.45vw + 9px, 20px);
+         background: var(--bg); color: var(--text); }
+  h1 { flex: none; font-size: 1.45em; margin: 0 0 var(--gap); }
+  h2 { font-size: 1.05em; margin: 0 0 .6em; }
+
+  /* ---- page layout: two equal columns that fill the window height ---- */
+  .layout { flex: 1; display: grid; grid-template-columns: 1fr 1fr;
+            grid-template-rows: minmax(min-content, 1fr); gap: var(--gap); }
+  .left   { display: flex; flex-direction: column; gap: var(--gap); min-width: 0; min-height: 0; }
+  .top    { flex: none; display: grid; grid-template-columns: minmax(0, 1.78fr) minmax(0, 1fr); gap: var(--gap); }
+  .right  { display: flex; flex-direction: column; gap: var(--gap); min-width: 0; min-height: 0; }
+  .right .panel { display: flex; flex-direction: column; min-height: 0; }
+  .right .mappanel { flex: 1; }
+  #map { min-height: 260px; }
+
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: .65em; padding: .9em 1em; min-width: 0; }
+  .line  { margin: 0 0 .45em; }
+  .row   { display: flex; gap: .5em; align-items: center; flex-wrap: wrap; margin-bottom: .55em; }
+  .note  { color: var(--muted); font-size: .8em; margin-top: .4em; }
+
+  button { font: inherit; padding: .3em .9em; border: 1px solid var(--btnline); border-radius: .4em; background: var(--btn); cursor: pointer; }
+  button:disabled { opacity: .45; cursor: default; }
+  button:focus-visible, input:focus-visible { outline: 2px solid #2f6f4f; outline-offset: 1px; }
+  input[type=number] { font: inherit; width: 5.5em; padding: .2em .35em; border: 1px solid var(--line); border-radius: .3em; }
+
+  /* ---- status pill ---- */
+  #status { display: inline-block; font-weight: 700; padding: .2em .65em; border-radius: .4em; background: #d8e4dc; }
+  #status.fire { background: #ef9a9a; }
+  #status.ok   { background: #a5d6a7; }
+  #status.lost { background: #f3c27a; }
+
+  /* ---- thermal panel: the 8x8 grid is always the biggest square that fits ---- */
+  .thermalpanel { display: flex; flex-direction: column; min-height: 0; }
+  .thermalbox { flex: 1; min-height: 0; container-type: size; display: flex; align-items: center; justify-content: center; }
+  #thermalEmpty { color: var(--muted); }
+  #thermal { display: grid; grid-template-columns: repeat(8, 1fr); grid-auto-rows: 1fr; gap: 1px;
+             width: min(100cqw, 100cqh); height: min(100cqw, 100cqh); background: #444; border: 1px solid #444; }
+  #thermal[hidden] { display: none; }
+  #thermal div { display: flex; align-items: center; justify-content: center; color: #fff;
+                 font-size: max(9px, calc(min(100cqw, 100cqh) / 8 * 0.36)); text-shadow: 0 0 3px #000, 0 0 3px #000; }
+
+  /* ---- camera image: grey box takes all spare height; the photo (4:3) is fitted inside by script ---- */
+  .camerapanel { flex: 1; min-height: 330px; display: flex; flex-direction: column; }
+  .imgbox { flex: 1; min-height: 0; overflow: hidden; background: var(--placeholder);
+            display: flex; align-items: center; justify-content: center; }
+  #photo  { display: block; }
+
+  /* ---- messages ---- */
+  .msgpanel { flex: none; }
+  .titlerow { display: flex; justify-content: space-between; align-items: baseline; gap: 1em; }
+  .titlerow h2 { margin: 0; }
+  #log { height: clamp(48px, 8vh, 160px); overflow: auto; resize: vertical; margin: .3em 0 0;
+         font: .8em/1.35 Consolas, monospace; color: var(--text); white-space: pre-wrap; }
+
+  /* ---- map fills the whole right column ---- */
+  #map { flex: 1; background: var(--placeholder); display: flex; align-items: center;
+         justify-content: center; text-align: center; padding: 10px; color: var(--muted); }
+
+  /* ---- narrow windows / phones: one column, page scrolls ---- */
+  @media (max-width: 950px) {
+    html, body { height: auto; }
+    .layout { min-height: 0; grid-template-columns: 1fr; grid-template-rows: auto; }
+    .top { grid-template-columns: 1fr; }
+    .camerapanel { flex: none; }
+    .imgbox { flex: none; aspect-ratio: 1 / 1; }
+    .right .mappanel { flex: none; }
+    .thermalbox { flex: none; height: 260px; }
+    #map { flex: none; height: 380px; }
+  }
+</style>
+</head>
+<body>
+
+<h1>AER 817: Wildfire Detection Drone</h1>
+
+<div class="layout">
+
+  <!-- ================= LEFT COLUMN ================= -->
+  <div class="left">
+
+    <div class="top">
+      <!-- connection + status -->
+      <div class="panel">
+        <div class="row">
+          <button id="btnConnect">Connect</button>
+          <button id="btnDisconnect" disabled>Disconnect</button>
+          <label>Baud <input id="baud" type="number" value="115200" step="1"></label>
+        </div>
+        <p class="line" id="connInfo">Disconnected</p>
+        <p class="line"><span id="linkInfo">Last packet: No data</span> &nbsp;&middot;&nbsp; <span id="uptime">Uptime: --</span></p>
+        <p class="line">STATUS: <span id="status">NO DATA</span></p>
+        <p class="line">Peak temperature: <b id="peak">No thermal data</b></p>
+        <p class="line" id="gpsInfo">GPS: No data</p>
+        <div class="row">
+          <label>Alert threshold (&deg;C) <input id="threshold" type="number" value="40" min="1" max="120" step="0.5"></label>
+          <span class="note" style="margin:0">Drone uses: <b id="droneThr">--</b></span>
+        </div>
+        <div class="row">
+          <button id="btnPhoto" disabled>Take Photo</button>
+          <span class="note" style="margin:0" id="photoReqInfo"></span>
+        </div>
+        <div class="note" id="hwInfo">Drone hardware: --</div>
+      </div>
+
+      <!-- thermal grid -->
+      <div class="panel thermalpanel">
+        <h2>Thermal readings &middot; &deg;C</h2>
+        <div class="thermalbox">
+          <span id="thermalEmpty">No thermal data</span>
+          <div id="thermal" hidden></div>
+        </div>
+        <div class="note" id="thermalNote">Waiting for thermal message</div>
+      </div>
+    </div>
+
+    <!-- camera image -->
+    <div class="panel camerapanel">
+      <div class="titlerow"><h2>Camera image</h2>
+        <label class="note" style="margin:0"><input type="checkbox" id="overlay" checked> Show thermal grid on photo</label></div>
+      <div class="imgbox" id="imgbox"><canvas id="photo" width="240" height="240"></canvas></div>
+      <div class="note" id="photoInfo">No photo received yet</div>
+    </div>
+
+  </div>
+
+  <!-- ================= RIGHT COLUMN ================= -->
+  <div class="right">
+    <div class="panel mappanel">
+      <h2>GPS position</h2>
+      <div id="map">Loading map...</div>
+      <p class="line" style="margin-top:10px">Coordinates: <span id="coords">No GPS position</span></p>
+      <div class="row" style="margin:0"><button id="btnCenter">Center map on drone</button></div>
+      <div class="note">Marker shows payload position, not fire location. Map needs internet.</div>
+    </div>
+
+    <!-- messages -->
+    <div class="panel msgpanel">
+      <div class="titlerow"><h2>Received messages</h2><span class="note" id="stats" style="margin:0"></span></div>
+      <pre id="log"></pre>
+    </div>
+  </div>
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="parser.js"></script>
+<script>
+// ===========================================================================
+//  SETTINGS
+// ===========================================================================
+const MAPTILER_KEY   = "JeQOTA91u4qTAtOxZijG";   // MapTiler API key
+const REPLY_DELAY_MS = 300;     // after a telemetry line arrives, wait this long, then send our command
+const LINK_LOST_MS   = 15000;   // no packet at all for this long = link lost
+const MAX_MISSING_PER_COMMAND = 10;  // how many missing chunks we ask for in one answer
+
+// ===========================================================================
+//  STATE
+// ===========================================================================
+const $ = (id) => document.getElementById(id);
+
+let port = null, reader = null, writer = null, readableClosed = null;
+let connected = false;
+
+let lastTelemetry = null;       // newest parsed telemetry object
+let lastPacketAt = 0;           // time of the newest valid line (any type)
+let goodLines = 0, badLines = 0;
+
+let photoReq = 0;               // "take photo" counter we send to the drone
+let lastReqAck = 0;             // counter the drone has confirmed
+let synced = false;             // true after the first telemetry (we copy the drone's counter)
+let replyTimer = null;
+let photoMode = false;          // true while the drone is sending a photo: we stay silent except when it says "E"
+
+const assembler = new PhotoAssembler();
+let currentImg = null;          // decoded photo (HTMLImageElement) or null
+let shownPhotoId = 0;           // id of the photo that is currently drawn
+let currentImgUrl = null;
+
+const logLines = [];
+
+// ===========================================================================
+//  LOG
+// ===========================================================================
+function log(text) {
+  logLines.push(text.length > 110 ? text.slice(0, 110) + '...' : text);
+  if (logLines.length > 40) logLines.shift();
+  const box = $('log');
+  box.textContent = logLines.join('\n');
+  box.scrollTop = box.scrollHeight;
+}
+
+// ===========================================================================
+//  SERIAL (Web Serial API - works in Chrome / Edge)
+// ===========================================================================
+async function connect() {
+  if (!('serial' in navigator)) { alert('Web Serial is not available. Use Chrome or Edge.'); return; }
+  try {
+    const baud = parseInt($('baud').value, 10) || 115200;
+    port = await navigator.serial.requestPort();           // browser shows the COM-port picker
+    await port.open({ baudRate: baud });
+
+    const decoder = new TextDecoderStream();               // bytes -> text
+    readableClosed = port.readable.pipeTo(decoder.writable);
+    reader = decoder.readable.getReader();
+    writer = port.writable.getWriter();
+
+    connected = true;
+    synced = false;
+    $('connInfo').textContent = 'Connected at ' + baud + ' baud';
+    setButtons();
+    log('--- connected ---');
+    readLoop();
+  } catch (e) {
+    log('Connect failed: ' + e.message);
+  }
+}
+
+async function disconnect() {
+  if (!connected) return;
+  connected = false;
+  try { await reader.cancel(); } catch (e) {}
+  try { await readableClosed; } catch (e) {}
+  try { writer.releaseLock(); } catch (e) {}
+  try { await port.close(); } catch (e) {}
+  $('connInfo').textContent = 'Disconnected';
+  setButtons();
+  log('--- disconnected ---');
+}
+
+// Reads text from the port, cuts it into lines at '\n', hands each line to handleLine().
+async function readLoop() {
+  let buffer = '';
+  try {
+    while (connected) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += value;
+      let nl;
+      while ((nl = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, nl).replace(/\r/g, '');
+        buffer = buffer.slice(nl + 1);
+        if (line.length > 0) handleLine(line);
+      }
+      if (buffer.length > 3000) buffer = '';               // garbage protection
+    }
+  } catch (e) {
+    log('Read error: ' + e.message);
+    disconnect();
+  }
+}
+
+function setButtons() {
+  $('btnConnect').disabled = connected;
+  $('btnDisconnect').disabled = !connected;
+  $('btnPhoto').disabled = !connected;
+}
+
+// ===========================================================================
+//  INCOMING LINES
+// ===========================================================================
+function handleLine(line) {
+  if (line[0] === '#') { log(line); return; }               // info line from the receiver ESP32, not from the drone
+  const msg = parseLine(line);                              // parser.js
+  if (!msg.ok) {
+    badLines++;
+    log('BAD (' + msg.error + '): ' + line);
+    updateStats();
+    return;
+  }
+  goodLines++;
+  lastPacketAt = performance.now();
+  if (msg.type === 'telemetry') { log('T #' + msg.seq + ' max=' + msg.maxTemp + ' alert=' + msg.alert); onTelemetry(msg); }
+  if (msg.type === 'photoChunk') { log('chunk ' + (msg.index + 1) + '/' + msg.total + ' of photo #' + msg.photoId); onPhotoChunk(msg); }
+  if (msg.type === 'photoStart') { log('PHOTO #' + msg.photoId + ' starting (' + msg.total + ' chunks) - staying silent'); onPhotoStart(msg); }
+  if (msg.type === 'photoEnd')   { log('PHOTO #' + msg.photoId + ' end of round - answering'); onPhotoEnd(msg); }
+  updateStats();
+}
+
+function onTelemetry(t) {
+  lastTelemetry = t;
+  if (!synced) { photoReq = t.reqAck; synced = true; }      // continue from the drone's counter
+  lastReqAck = t.reqAck;
+  photoMode = false;                                         // the drone only sends telemetry when no photo is in progress
+
+  updateStatusPanel();
+  drawThermalGrid(t.grid);
+  drawPhoto();
+  updateMap(t);
+  updatePhotoReqInfo();
+  scheduleReply();                                           // the drone is now listening
+}
+
+function onPhotoStart(s) {            // "photo sending": get ready and stay silent
+  assembler.start(s.photoId, s.total);
+  photoMode = true;
+  updatePhotoInfo();
+}
+
+function onPhotoChunk(c) {
+  assembler.addChunk(c);
+  photoMode = true;
+  updatePhotoInfo();
+  if (assembler.isComplete() && shownPhotoId !== assembler.photoId) showCompletePhoto();
+}
+
+function onPhotoEnd(e) {              // "your turn": answer with the list of chunks we are missing
+  assembler.start(e.photoId, e.total);   // (in case we heard nothing of this photo yet)
+  photoMode = true;
+  updatePhotoInfo();
+  scheduleReply();
+}
+
+// ===========================================================================
+//  OUTGOING COMMAND  (threshold + photo request + list of missing chunks)
+// ===========================================================================
+// LoRa is half-duplex, so we only talk right after the drone's telemetry
+// (the drone stays quiet for a moment after sending it).
+function scheduleReply() {
+  if (replyTimer) return;
+  replyTimer = setTimeout(() => { replyTimer = null; sendCommand(); }, REPLY_DELAY_MS);
+}
+
+async function sendCommand() {
+  if (!connected || !writer) return;
+
+  let thr = parseFloat($('threshold').value);
+  if (!isFinite(thr)) thr = 40;
+  thr = Math.min(120, Math.max(1, thr));
+
+  // while a photo is in progress this is the answer to "E": the chunks we are missing (empty list = got everything)
+  const missing = photoMode ? assembler.missing(MAX_MISSING_PER_COMMAND) : [];
+  const cmd = buildCommand(thr, photoReq, assembler.photoId, missing);   // parser.js
+
+  try {
+    await writer.write(new TextEncoder().encode(cmd));
+    log('SENT: ' + cmd.trim());
+    if (photoMode && missing.length === 0) { photoMode = false; updatePhotoInfo(); }   // photo finished
+  } catch (e) {
+    log('Write error: ' + e.message);
+  }
+}
+
+// ===========================================================================
+//  UI: STATUS
+// ===========================================================================
+function updateStatusPanel() {
+  const t = lastTelemetry;
+  if (!t) return;
+  $('peak').textContent = t.maxTemp.toFixed(1) + ' \u00B0C';
+  $('droneThr').textContent = t.threshold.toFixed(1) + ' \u00B0C';
+  $('uptime').textContent = 'Uptime: ' + t.uptime + ' seconds';
+  $('hwInfo').textContent = 'Drone hardware: thermal ' + (t.hw.thermal ? 'OK' : 'FAILED') +
+                            ', camera ' + (t.hw.camera ? 'OK' : 'FAILED') +
+                            ', SD ' + (t.hw.sd ? 'OK' : 'FAILED');
+
+  const hasPos = t.lat !== 0 || t.lon !== 0;
+  $('coords').textContent = hasPos
+    ? t.lat.toFixed(6) + ', ' + t.lon.toFixed(6) + (t.gpsFix ? '  (live, ' + t.sats + ' sats)' : '  (last known - no live GPS fix)')
+    : 'No GPS position';
+  $('gpsInfo').textContent = hasPos
+    ? (t.gpsFix ? 'GPS: live fix, ' + t.sats + ' satellites' : 'GPS: no live fix (showing last known position)')
+    : 'GPS: no fix yet';
+  $('thermalNote').textContent = 'Telemetry #' + t.seq;
+}
+
+// once per second: status box + link text
+function refreshLinkStatus() {
+  const box = $('status');
+  if (!lastTelemetry) {
+    box.textContent = 'NO DATA'; box.className = '';
+    return;
+  }
+  const age = (performance.now() - lastPacketAt) / 1000;
+  $('linkInfo').textContent = 'Last packet: ' + age.toFixed(0) + ' s ago';
+  if (age * 1000 > LINK_LOST_MS) {
+    box.textContent = 'LINK LOST'; box.className = 'lost';
+  } else if (lastTelemetry.alert) {
+    box.textContent = 'FIRE'; box.className = 'fire';
+  } else {
+    box.textContent = 'OK'; box.className = 'ok';
+  }
+}
+
+function updateStats() {
+  $('stats').textContent = 'Good lines: ' + goodLines + '   Bad lines: ' + badLines;
+}
+
+function updatePhotoReqInfo() {
+  $('photoReqInfo').textContent = (photoReq !== lastReqAck) ? 'Request sent, waiting for the drone...' : '';
+}
+
+// ===========================================================================
+//  UI: THERMAL GRID
+// ===========================================================================
+const cells = [];
+for (let i = 0; i < 64; i++) {
+  const d = document.createElement('div');
+  d.style.background = '#555';
+  $('thermal').appendChild(d);
+  cells.push(d);
+}
+
+// blue (cold) -> red (hot)
+function tempColor(v, lo, hi) {
+  const t = Math.min(1, Math.max(0, (v - lo) / (hi - lo)));
+  return 'hsl(' + Math.round(240 * (1 - t)) + ', 90%, 48%)';
+}
+
+function gridRange(grid) {
+  const lo = Math.min(...grid);
+  const hi = Math.max(...grid, lo + 10);                    // always show at least a 10 degree span
+  return [lo, hi];
+}
+
+function drawThermalGrid(grid) {
+  $('thermal').hidden = false;
+  $('thermalEmpty').hidden = true;
+  const [lo, hi] = gridRange(grid);
+  for (let i = 0; i < 64; i++) {
+    cells[i].style.background = tempColor(grid[i], lo, hi);
+    cells[i].textContent = Math.round(grid[i]);
+  }
+}
+
+// ===========================================================================
+//  UI: PHOTO (with the 8x8 thermal grid drawn on top)
+// ===========================================================================
+function drawPhoto() {
+  const c = $('photo'), ctx = c.getContext('2d');
+  const W = c.width, H = c.height;
+  ctx.clearRect(0, 0, W, H);
+
+  if (currentImg) {
+    ctx.drawImage(currentImg, 0, 0, W, H);          // the canvas has the same shape as the photo
+  } else {
+    ctx.fillStyle = '#edf1ed'; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#5f6d65'; ctx.font = Math.round(H * 0.07) + 'px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText('No image', W / 2, H / 2);
+  }
+
+  if (!currentImg || !$('overlay').checked || !lastTelemetry) return;
+
+  const grid = lastTelemetry.grid;
+  const [lo, hi] = gridRange(grid);
+  const cw = W / 8, ch = H / 8;
+
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.font = 'bold ' + Math.max(10, Math.round(ch * 0.4)) + 'px sans-serif';
+  const outline = Math.max(2, ch * 0.1);
+  for (let r = 0; r < 8; r++) {
+    for (let col = 0; col < 8; col++) {
+      const v = grid[r * 8 + col];
+      ctx.globalAlpha = 0.35;
+      ctx.fillStyle = tempColor(v, lo, hi);
+      ctx.fillRect(col * cw, r * ch, cw, ch);
+      ctx.globalAlpha = 1;
+      ctx.lineWidth = outline; ctx.lineJoin = 'round'; ctx.strokeStyle = '#000';
+      ctx.strokeText(Math.round(v), col * cw + cw / 2, r * ch + ch / 2);
+      ctx.fillStyle = '#fff';
+      ctx.fillText(Math.round(v), col * cw + cw / 2, r * ch + ch / 2);
+    }
+  }
+  ctx.strokeStyle = 'rgba(255,255,255,0.7)'; ctx.lineWidth = Math.max(1, ch * 0.02);
+  for (let i = 0; i <= 8; i++) {
+    ctx.beginPath(); ctx.moveTo(i * cw, 0); ctx.lineTo(i * cw, H); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(0, i * ch); ctx.lineTo(W, i * ch); ctx.stroke();
+  }
+}
+
+// Makes the photo canvas the biggest rectangle (same shape as the photo) that fits in the grey box
+function fitPhotoCanvas() {
+  const box = $('imgbox'), c = $('photo');
+  const bw = box.clientWidth, bh = box.clientHeight;
+  if (bw < 20 || bh < 20) return;
+  const aspect = currentImg ? currentImg.width / currentImg.height : 1;   // 1 = square placeholder
+  const w = Math.floor(Math.min(bw, bh * aspect));
+  const h = Math.floor(w / aspect);
+  const dpr = window.devicePixelRatio || 1;
+  c.style.width = w + 'px';
+  c.style.height = h + 'px';
+  c.width = Math.round(w * dpr);
+  c.height = Math.round(h * dpr);
+  drawPhoto();
+}
+
+function showCompletePhoto() {
+  shownPhotoId = assembler.photoId;
+  const url = URL.createObjectURL(new Blob([assembler.toBytes()], { type: 'image/jpeg' }));
+  const img = new Image();
+  img.onload = () => {
+    currentImg = img;
+    if (currentImgUrl) URL.revokeObjectURL(currentImgUrl);
+    currentImgUrl = url;
+    fitPhotoCanvas();                                // resizes the canvas to the photo's shape and draws it
+    updatePhotoInfo();
+  };
+  img.onerror = () => {
+    $('photoInfo').textContent = 'Photo #' + assembler.photoId + ' arrived but the JPEG is damaged. Click Take Photo to try again.';
+  };
+  img.src = url;
+}
+
+function updatePhotoInfo() {
+  const a = assembler;
+  let text;
+  if (a.photoId === 0) {
+    text = 'No photo received yet';
+  } else if (a.isComplete()) {
+    text = 'Photo #' + a.photoId + ' complete (' + a.total + ' chunks)';
+  } else {
+    text = 'Photo #' + a.photoId + ': received ' + a.received + ' of ' + a.total + ' chunks' +
+           (photoMode ? ' (ground station stays silent until the drone asks)' : ' (transfer stopped)');
+  }
+  $('photoInfo').textContent = text;
+}
+
+// ===========================================================================
+//  UI: MAP (MapTiler tiles shown with Leaflet)
+// ===========================================================================
+let map = null, marker = null, mapCentered = false;
+
+function initMap() {
+  const box = $('map');
+  if (typeof L === 'undefined') { box.textContent = 'Map library did not load (no internet?). Everything else still works.'; return; }
+  if (MAPTILER_KEY === 'YOUR_MAPTILER_KEY') { box.textContent = 'Paste your MapTiler key into MAPTILER_KEY (top of the script) to show the map.'; return; }
+
+  box.textContent = '';
+  box.style.display = 'block';
+  box.style.padding = '0';
+  map = L.map('map').setView([43.6532, -79.3832], 11);
+  L.tileLayer('https://api.maptiler.com/maps/streets-v2/{z}/{x}/{y}.png?key=' + MAPTILER_KEY, {
+    tileSize: 512, zoomOffset: -1, minZoom: 1, crossOrigin: true,
+    attribution: '&copy; MapTiler &copy; OpenStreetMap contributors'
+  }).addTo(map);
+  new ResizeObserver(() => map.invalidateSize()).observe(box);   // keep tiles correct when the window resizes
+}
+
+function updateMap(t) {
+  if (!map) return;
+  if (t.lat === 0 && t.lon === 0) return;                    // no position yet
+  const pos = [t.lat, t.lon];
+  if (!marker) marker = L.circleMarker(pos, { radius: 9, color: '#7a0000', fillColor: '#e53935', fillOpacity: 0.9 }).addTo(map);
+  else marker.setLatLng(pos);
+  if (!mapCentered) { map.setView(pos, 16); mapCentered = true; }
+}
+
+// ===========================================================================
+//  BUTTONS + START-UP
+// ===========================================================================
+$('btnConnect').addEventListener('click', connect);
+$('btnDisconnect').addEventListener('click', disconnect);
+$('btnPhoto').addEventListener('click', () => {
+  photoReq++;                                                // the change of this number = "take a photo"
+  updatePhotoReqInfo();
+  log('Photo requested (#' + photoReq + '), will be sent after the next telemetry');
+});
+$('btnCenter').addEventListener('click', () => {
+  if (map && marker) map.setView(marker.getLatLng(), 16);
+});
+$('overlay').addEventListener('change', drawPhoto);
+
+initMap();
+new ResizeObserver(fitPhotoCanvas).observe($('imgbox'));   // re-fit the photo whenever the window changes
+fitPhotoCanvas();
+updateStats();
+setInterval(refreshLinkStatus, 1000);
+</script>
+</body>
+</html>

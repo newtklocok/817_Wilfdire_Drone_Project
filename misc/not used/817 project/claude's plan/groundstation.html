@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AER 817 Ground Station</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+  :root { --bg:#f7f9f7; --card:#fff; --line:#c3cfc8; --text:#16221c; --muted:#5f6d65;
+          --ph:#edf1ed; --btn:#dcebe0; --btnline:#8fae9a; --gap:clamp(10px, 1.2vw, 20px); }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body { margin: 0; padding: var(--gap); display: flex; flex-direction: column;
+         font-family: "Segoe UI", system-ui, Arial, sans-serif; font-size: clamp(14px, 0.4vw + 10px, 20px);
+         background: var(--bg); color: var(--text); }
+  h1 { flex: none; font-size: 1.4em; margin: 0 0 var(--gap); }
+  h2 { font-size: 1.1em; margin: 0 0 .6em; }
+
+  /* 2 x 2 cards that fill the window */
+  .grid { flex: 1; min-height: 640px; display: grid; gap: var(--gap);
+          grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: .7em; padding: 1em 1.1em;
+          display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  p { margin: 0 0 .45em; }
+  .row { display: flex; gap: .5em; align-items: center; flex-wrap: wrap; margin-bottom: .6em; }
+  .muted { color: var(--muted); }
+
+  button { font: inherit; padding: .3em .9em; border: 1px solid var(--btnline); border-radius: .4em; background: var(--btn); cursor: pointer; }
+  button:disabled { opacity: .45; cursor: default; }
+  input[type=number] { font: inherit; width: 5.5em; padding: .2em .35em; border: 1px solid var(--line); border-radius: .3em; }
+
+  #status { display: inline-block; font-weight: 700; padding: .15em .6em; border-radius: .4em; background: #d8e4dc; }
+  #status.fire { background: #ef9a9a; }
+  #status.ok   { background: #a5d6a7; }
+  #status.lost { background: #f3c27a; }
+
+  /* thermal grid = biggest square that fits the card */
+  .thermalbox { flex: 1; min-height: 0; container-type: size; display: flex; align-items: center; justify-content: flex-start; }
+  #thermal { display: grid; grid-template-columns: repeat(8, 1fr); grid-auto-rows: 1fr; gap: 1px; background: #fff;
+             width: min(100cqw, 100cqh); height: min(100cqw, 100cqh); border: 1px solid #fff; }
+  #thermal div { display: flex; align-items: center; justify-content: center; background: #444; color: #fff;
+                 font-size: max(9px, calc(min(100cqw, 100cqh) / 8 * 0.3)); text-shadow: 0 0 3px #000, 0 0 3px #000; }
+
+  #map { flex: 1; min-height: 0; background: var(--ph); padding: .6em; }
+  #log { flex: 1; min-height: 0; overflow: auto; margin: 0; font: .85em/1.4 Consolas, monospace; white-space: pre-wrap; }
+
+  @media (max-width: 900px) {
+    html, body { height: auto; }
+    .grid { grid-template-columns: 1fr; grid-template-rows: auto; min-height: 0; }
+    .card { min-height: 320px; }
+  }
+</style>
+</head>
+<body>
+<h1>AER 817 Ground Station</h1>
+
+<div class="grid">
+
+  <!-- ============ CONNECTION ============ -->
+  <div class="card">
+    <h2>Connection</h2>
+    <div class="row">
+      <button id="btnConnect">Connect</button>
+      <button id="btnDisconnect" disabled>Disconnect</button>
+      <label class="muted">Baud <input id="baud" type="number" value="9600"></label>
+    </div>
+    <p id="connInfo" class="muted">Disconnected</p>
+    <p>Status: <span id="status">NO DATA</span></p>
+    <p>Peak temperature: <b id="peak">&mdash;</b></p>
+    <p id="lastPacket" class="muted">Last packet: no data</p>
+    <p id="uptime" class="muted">Uptime: &mdash;</p>
+    <p id="hw" class="muted">Thermal camera: &mdash; &nbsp;&middot;&nbsp; GPS: &mdash;</p>
+    <div class="row">
+      <label>Alert threshold (&deg;C) <input id="threshold" type="number" value="40" min="1" max="119" step="0.5"></label>
+      <span class="muted">Drone uses: <b id="droneThr">&mdash;</b></span>
+    </div>
+  </div>
+
+  <!-- ============ THERMAL GRID ============ -->
+  <div class="card">
+    <h2>Thermal grid</h2>
+    <p id="thermalNote" class="muted">Waiting for thermal data</p>
+    <div class="thermalbox"><div id="thermal"></div></div>
+  </div>
+
+  <!-- ============ GPS ============ -->
+  <div class="card">
+    <h2>GPS position</h2>
+    <p id="coords" class="muted">Waiting for GPS data</p>
+    <div id="map">Set MAPTILER_KEY to show the map. Coordinates appear above.</div>
+  </div>
+
+  <!-- ============ SERIAL MESSAGES ============ -->
+  <div class="card">
+    <h2>Serial messages <span class="muted" id="stats" style="font-weight:normal; font-size:.8em"></span></h2>
+    <pre id="log"></pre>
+  </div>
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="parser.js"></script>
+<script>
+// ============================ SETTINGS ============================
+const MAPTILER_KEY = "OGTf2DuBWcguZfL0yCph";
+const REPLY_DELAY_MS = 300;                 // wait this long after telemetry before sending a command (radio is half-duplex)
+const LINK_LOST_MS   = 15000;               // no packet for this long = link lost
+
+// ============================== STATE ==============================
+const $ = (id) => document.getElementById(id);
+let port, reader, writer, readableClosed;
+let connected = false;
+let last = null;              // newest telemetry object
+let lastPacketAt = 0;
+let good = 0, bad = 0;
+const logLines = [];
+const t0 = performance.now();
+
+function log(text) {
+  const s = ((performance.now() - t0) / 1000).toFixed(1).padStart(6);
+  logLines.push(s + 's  ' + (text.length > 120 ? text.slice(0, 120) + '...' : text));
+  if (logLines.length > 60) logLines.shift();
+  $('log').textContent = logLines.join('\n');
+  $('log').scrollTop = $('log').scrollHeight;
+}
+
+// ============================== SERIAL =============================
+async function connect() {
+  if (!('serial' in navigator)) { alert('Web Serial needs Chrome or Edge.'); return; }
+  try {
+    const baud = parseInt($('baud').value, 10) || 9600;
+    port = await navigator.serial.requestPort();
+    await port.open({ baudRate: baud });
+    const decoder = new TextDecoderStream();
+    readableClosed = port.readable.pipeTo(decoder.writable);
+    reader = decoder.readable.getReader();
+    writer = port.writable.getWriter();
+    connected = true;
+    $('connInfo').textContent = 'Connected at ' + baud + ' baud';
+    setButtons();
+    log('connected');
+    readLoop();
+  } catch (e) { log('Connect failed: ' + e.message); }
+}
+
+async function disconnect() {
+  if (!connected) return;
+  connected = false;
+  try { await reader.cancel(); } catch (e) {}
+  try { await readableClosed; } catch (e) {}
+  try { writer.releaseLock(); } catch (e) {}
+  try { await port.close(); } catch (e) {}
+  $('connInfo').textContent = 'Disconnected';
+  setButtons();
+  log('disconnected');
+}
+
+async function readLoop() {            // cuts the incoming text into lines
+  let buffer = '';
+  try {
+    while (connected) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += value;
+      let nl;
+      while ((nl = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, nl).replace(/\r/g, '');
+        buffer = buffer.slice(nl + 1);
+        if (line.length > 0) handleLine(line);
+      }
+      if (buffer.length > 3000) buffer = '';
+    }
+  } catch (e) {
+    log('Read failed: ' + e.message);
+    disconnect();
+  }
+}
+
+function setButtons() {
+  $('btnConnect').disabled = connected;
+  $('btnDisconnect').disabled = !connected;
+}
+
+// ============================ INCOMING =============================
+function handleLine(line) {
+  const t = parseLine(line);                     // parser.js
+  if (!t.ok) { bad++; log('BAD (' + t.error + '): ' + line); updateStats(); return; }
+  good++;
+  last = t;
+  lastPacketAt = performance.now();
+  log('T #' + t.seq + '  max ' + t.maxTemp + ' C  alert ' + t.alert + '  gps ' + (t.gpsFix ? 'fix' : 'no fix'));
+  showTelemetry(t);
+  updateStats();
+  if (Math.abs(thresholdBox() - t.threshold) > 0.05) setTimeout(sendThreshold, REPLY_DELAY_MS);   // drone has an old threshold
+}
+
+function updateStats() { $('stats').textContent = '(good ' + good + ', bad ' + bad + ')'; }
+
+// ============================= OUTGOING ============================
+function thresholdBox() {
+  const v = parseFloat($('threshold').value);
+  return isFinite(v) ? Math.min(119, Math.max(1, v)) : 40;
+}
+
+// Sent only while the drone's threshold differs from the box. The drone reports its threshold in
+// every telemetry line, so we keep sending until it matches (a lost packet fixes itself).
+async function sendThreshold() {
+  if (!connected || !writer) return;
+  const cmd = buildCommand(thresholdBox());      // parser.js
+  try {
+    await writer.write(new TextEncoder().encode(cmd));
+    log('SENT: ' + cmd.trim());
+  } catch (e) { log('Write failed: ' + e.message); }
+}
+
+// ================================ UI ===============================
+const cells = [];
+for (let i = 0; i < 64; i++) { const d = document.createElement('div'); d.textContent = '\u2014'; $('thermal').appendChild(d); cells.push(d); }
+
+function tempColor(v, lo, hi) {                  // blue (cold) -> red (hot)
+  const k = Math.min(1, Math.max(0, (v - lo) / (hi - lo)));
+  return 'hsl(' + Math.round(240 * (1 - k)) + ', 90%, 48%)';
+}
+
+function showTelemetry(t) {
+  // thermal grid
+  const lo = Math.min(...t.grid), hi = Math.max(...t.grid, lo + 10);
+  for (let i = 0; i < 64; i++) {
+    cells[i].style.background = tempColor(t.grid[i], lo, hi);
+    cells[i].textContent = t.grid[i].toFixed(1);
+  }
+  $('thermalNote').textContent = t.thermalOk ? 'Telemetry #' + t.seq : 'Thermal camera not responding on the drone';
+
+  // connection card
+  $('peak').textContent = t.maxTemp.toFixed(1) + ' \u00B0C';
+  $('droneThr').textContent = t.threshold.toFixed(1) + ' \u00B0C';
+  $('uptime').textContent = 'Uptime: ' + t.uptime + ' s';
+  const hasPos = t.lat !== 0 || t.lon !== 0;
+  $('hw').textContent = 'Thermal camera: ' + (t.thermalOk ? 'OK' : 'FAILED') + '  \u00B7  GPS: ' +
+                        (t.gpsFix ? 'fix, ' + t.sats + ' satellites' : (hasPos ? 'no live fix' : 'searching'));
+
+  // GPS card
+  $('coords').textContent = hasPos
+    ? t.lat.toFixed(6) + ', ' + t.lon.toFixed(6) + (t.gpsFix ? '  (live)' : '  (last known position)')
+    : 'Waiting for GPS fix (needs a clear view of the sky)';
+  if (hasPos) updateMap(t.lat, t.lon);
+}
+
+setInterval(() => {                              // once per second: status pill + "last packet"
+  const box = $('status');
+  if (!last) { box.textContent = 'NO DATA'; box.className = ''; return; }
+  const age = performance.now() - lastPacketAt;
+  $('lastPacket').textContent = 'Last packet: ' + (age / 1000).toFixed(0) + ' s ago';
+  if (age > LINK_LOST_MS)  { box.textContent = 'LINK LOST'; box.className = 'lost'; }
+  else if (last.alert)     { box.textContent = 'FIRE';      box.className = 'fire'; }
+  else                     { box.textContent = 'OK';        box.className = 'ok'; }
+}, 1000);
+
+// ================================ MAP ==============================
+let map = null, marker = null, centered = false;
+function initMap() {
+  if (typeof L === 'undefined') { $('map').textContent = 'Map library did not load (no internet?). Coordinates still appear above.'; return; }
+  if (MAPTILER_KEY === 'YOUR_MAPTILER_KEY') return;           // keep the "Set MAPTILER_KEY" message
+  $('map').textContent = '';
+  $('map').style.padding = '0';
+  map = L.map('map').setView([43.6532, -79.3832], 11);
+  L.tileLayer('https://api.maptiler.com/maps/streets-v2/{z}/{x}/{y}.png?key=' + MAPTILER_KEY, {
+    tileSize: 512, zoomOffset: -1, minZoom: 1, crossOrigin: true,
+    attribution: '&copy; MapTiler &copy; OpenStreetMap contributors'
+  }).addTo(map);
+  new ResizeObserver(() => map.invalidateSize()).observe($('map'));
+}
+function updateMap(lat, lon) {
+  if (!map) return;
+  if (!marker) marker = L.circleMarker([lat, lon], { radius: 9, color: '#7a0000', fillColor: '#e53935', fillOpacity: 0.9 }).addTo(map);
+  else marker.setLatLng([lat, lon]);
+  if (!centered) { map.setView([lat, lon], 16); centered = true; }
+}
+
+// =============================== START =============================
+$('btnConnect').addEventListener('click', connect);
+$('btnDisconnect').addEventListener('click', disconnect);
+initMap();
+updateStats();
+</script>
+</body>
+</html>

@@ -1,0 +1,322 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AER 817 Ground Station</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0 auto;
+    max-width: 1280px;
+    padding: 20px;
+    font: 16px system-ui, sans-serif;
+    color: #16221c;
+    background: #f7f9f7;
+  }
+  h1 { margin: 0 0 16px; font-size: 1.5rem; }
+  h2 { margin: 0 0 12px; font-size: 1.1rem; }
+  p { margin: 10px 0; }
+  main { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  section {
+    min-width: 0;
+    padding: 16px;
+    background: #fff;
+    border: 1px solid #c3cfc8;
+    border-radius: 10px;
+  }
+  .row { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+  input, button { font: inherit; padding: 5px 8px; }
+  input { width: 6em; }
+  #status { font-weight: bold; }
+  #thermal {
+    display: grid;
+    grid-template-columns: repeat(8, 1fr);
+    gap: 1px;
+    max-width: 380px;
+  }
+  #thermal span {
+    display: grid;
+    place-items: center;
+    aspect-ratio: 1;
+    color: #fff;
+    background: #444;
+    font-size: clamp(9px, 2vw, 15px);
+    text-shadow: 0 1px 3px #000;
+  }
+  #map { min-height: 300px; background: #edf1ed; }
+  #log { height: 130px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+  @media (max-width: 760px) { main { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<h1>AER 817 Ground Station</h1>
+<main>
+  <section>
+    <h2>Connection</h2>
+    <div class="row">
+      <button id="connect">Connect</button>
+      <button id="disconnect" disabled>Disconnect</button>
+    </div>
+    <p id="connection">Disconnected</p>
+    <p id="status">Waiting for telemetry</p>
+    <p id="age"></p>
+    <div class="row">
+      <label>Alert threshold (°C)
+        <input id="threshold" type="number" value="40" min="1" max="120" step="0.5">
+      </label>
+      <span id="actualThreshold">Drone uses: —</span>
+    </div>
+  </section>
+
+  <section>
+    <h2>Thermal grid</h2>
+    <p id="peak">Waiting for thermal data</p>
+    <div id="thermal" aria-label="8 by 8 thermal grid"></div>
+  </section>
+
+  <section>
+    <h2>GPS position</h2>
+    <p id="gps">Waiting for GPS data</p>
+    <div id="map"></div>
+  </section>
+
+  <section>
+    <h2>Serial messages</h2>
+    <pre id="log"></pre>
+  </section>
+</main>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="parser.js"></script>
+<script>
+const MAPTILER_KEY = 'YOUR_MAPTILER_KEY';
+const RADIO_BAUD = 9600;
+const REPLY_DELAY_MS = 300;
+const REPLY_DEADLINE_MS = 1200;
+const LINK_TIMEOUT_MS = 15000;
+const $ = id => document.getElementById(id);
+
+let session = null;
+let busy = false;
+let replyTimer = null;
+let lastPacket = null;
+let lastPacketAt = 0;
+let map = null;
+let marker = null;
+
+const logs = [];
+const cells = Array.from({ length: 64 }, () => {
+  const cell = document.createElement('span');
+  cell.textContent = '—';
+  $('thermal').append(cell);
+  return cell;
+});
+
+function log(message) {
+  logs.push(message);
+  if (logs.length > 40) logs.shift();
+  $('log').textContent = logs.join('\n');
+  $('log').scrollTop = $('log').scrollHeight;
+}
+
+function updateButtons() {
+  $('connect').disabled = busy || session !== null;
+  $('disconnect').disabled = busy || session === null;
+}
+
+async function connect() {
+  if (busy || session) return;
+  if (!navigator.serial) {
+    log('Web Serial is unavailable. Use Chrome or Edge.');
+    return;
+  }
+
+  busy = true;
+  updateButtons();
+  let port;
+  try {
+    port = await navigator.serial.requestPort();
+    await port.open({ baudRate: RADIO_BAUD });
+    session = { port, reader: null, writer: null };
+    session.reader = port.readable.getReader();
+    session.writer = port.writable.getWriter();
+
+    lastPacket = null;
+    $('connection').textContent = 'Connected at ' + RADIO_BAUD + ' baud';
+    refreshStatus();
+    readLoop(session);
+  } catch (error) {
+    log('Connect failed: ' + error.message);
+    if (session) await disconnect(session);
+  } finally {
+    busy = false;
+    updateButtons();
+  }
+}
+
+async function disconnect(openSession = session) {
+  if (!openSession || openSession !== session) return;
+  session = null;
+  busy = true;
+  clearTimeout(replyTimer);
+  updateButtons();
+
+  try { await openSession.reader?.cancel(); } catch {}
+  try { openSession.reader?.releaseLock(); } catch {}
+  try { openSession.writer?.releaseLock(); } catch {}
+  try { await openSession.port.close(); } catch {}
+
+  $('connection').textContent = 'Disconnected';
+  refreshStatus();
+  busy = false;
+  updateButtons();
+}
+
+async function readLoop(openSession) {
+  const decoder = new TextDecoder();
+  const packetBoundary = /[\r\n]|\*[0-9a-f]{2}/i;
+  const parserReady = typeof parseLine === 'function' && typeof buildCommand === 'function';
+  let buffer = '';
+  let receivedBytes = 0;
+
+  $('connection').textContent = 'Connected at ' + RADIO_BAUD + ' baud | RX 0 bytes';
+  if (!parserReady) log('parser.js did not load. Save it beside groundstation.html and reload.');
+
+  try {
+    while (session === openSession) {
+      const { value, done } = await openSession.reader.read();
+      if (done || session !== openSession) break;
+
+      receivedBytes += value.byteLength;
+      $('connection').textContent =
+        'Connected at ' + RADIO_BAUD + ' baud | RX ' + receivedBytes + ' bytes';
+      if (!parserReady) continue;
+
+      buffer += decoder.decode(value, { stream: true });
+      let boundary;
+      while ((boundary = packetBoundary.exec(buffer)) !== null) {
+        const end = boundary.index + boundary[0].length;
+        const line = buffer.slice(0, end).trim();
+        buffer = buffer.slice(end);
+        if (line) {
+          const start = line.lastIndexOf('T,');
+          handleLine(start < 0 ? line : line.slice(start), openSession);
+        }
+      }
+
+      if (buffer.length > 1024) {
+        log('Serial bytes arrived without a recognizable packet boundary.');
+        buffer = '';
+      }
+    }
+  } catch (error) {
+    if (session === openSession) log('Read failed: ' + error.message);
+  }
+  if (session === openSession) await disconnect(openSession);
+}
+
+function handleLine(line, openSession) {
+  const packet = parseLine(line);
+  if (packet.error) {
+    log('Ignored: ' + packet.error + ' | ' + line.slice(0, 80));
+    return;
+  }
+
+  lastPacket = packet;
+  lastPacketAt = performance.now();
+  log('RX telemetry #' + packet.seq);
+  $('actualThreshold').textContent = 'Drone uses: ' + packet.threshold.toFixed(1) + ' °C';
+  $('peak').textContent = packet.thermalOk
+    ? 'Hottest pixel: ' + packet.maxTemp.toFixed(1) + ' °C'
+    : 'Thermal sensor unavailable';
+  drawGrid(packet);
+  showGps(packet);
+  refreshStatus();
+
+  // Both radios can listen between telemetry packets. Drop delayed replies.
+  const deadline = lastPacketAt + REPLY_DEADLINE_MS;
+  clearTimeout(replyTimer);
+  replyTimer = setTimeout(async () => {
+    if (session !== openSession || performance.now() > deadline) return;
+
+    const entered = $('threshold').valueAsNumber;
+    const threshold = Number.isFinite(entered) ? Math.min(120, Math.max(1, entered)) : 40;
+    const command = buildCommand(threshold);
+    try {
+      await openSession.writer.write(new TextEncoder().encode(command));
+      log('TX ' + command.trim());
+    } catch (error) {
+      if (session === openSession) log('Write failed: ' + error.message);
+    }
+  }, REPLY_DELAY_MS);
+}
+
+function refreshStatus() {
+  if (!session || !lastPacket) {
+    $('status').textContent = session ? 'Waiting for telemetry' : 'Disconnected';
+    $('age').textContent = '';
+    return;
+  }
+
+  const age = performance.now() - lastPacketAt;
+  $('age').textContent = 'Last packet ' + Math.floor(age / 1000) + ' s ago';
+  if (age > LINK_TIMEOUT_MS) $('status').textContent = 'Link lost';
+  else if (!lastPacket.thermalOk) $('status').textContent = 'Thermal sensor unavailable';
+  else $('status').textContent = lastPacket.alert ? 'Temperature alert' : 'Monitoring';
+}
+
+function drawGrid(packet) {
+  const low = Math.min(...packet.grid);
+  const high = Math.max(low + 10, ...packet.grid);
+  cells.forEach((cell, i) => {
+    const value = packet.grid[i];
+    const hue = 240 * (high - value) / (high - low);
+    cell.textContent = packet.thermalOk ? Math.round(value) : '—';
+    cell.style.background = packet.thermalOk ? 'hsl(' + hue + ', 90%, 42%)' : '#444';
+  });
+}
+
+function initMap() {
+  if (typeof L === 'undefined' || MAPTILER_KEY === 'YOUR_MAPTILER_KEY') {
+    $('map').textContent = 'Set MAPTILER_KEY to show the map. Coordinates appear above.';
+    return;
+  }
+
+  map = L.map('map').setView([0, 0], 2);
+  L.tileLayer('https://api.maptiler.com/maps/streets-v2/{z}/{x}/{y}.png?key=' +
+    encodeURIComponent(MAPTILER_KEY), {
+    tileSize: 512,
+    zoomOffset: -1,
+    minZoom: 1,
+    attribution: '&copy; MapTiler &copy; OpenStreetMap contributors'
+  }).addTo(map);
+}
+
+function showGps(t) {
+  if (!t.gpsFix && t.lat === 0 && t.lon === 0) {
+    $('gps').textContent = 'No GPS fix yet';
+    return;
+  }
+
+  const position = [t.lat, t.lon];
+  $('gps').textContent = position.map(value => value.toFixed(6)).join(', ') +
+    (t.gpsFix ? ' | ' + t.sats + ' satellites' : ' | last known position');
+
+  if (!map) return;
+  if (marker) {
+    marker.setLatLng(position);
+  } else {
+    marker = L.marker(position).addTo(map);
+    map.setView(position, 16);
+  }
+}
+
+$('connect').addEventListener('click', connect);
+$('disconnect').addEventListener('click', () => disconnect());
+initMap();
+setInterval(refreshStatus, 1000);
+</script>
+</body>
+</html>
